@@ -415,15 +415,12 @@ impl BacktestEngine {
     ///   `aggregation_source` is not [`AggregationSource::External`].
     pub fn add_data(
         &mut self,
-        mut data: Vec<Data>,
+        data: Vec<Data>,
         client_id: Option<ClientId>,
         validate: bool,
         sort: bool,
     ) -> anyhow::Result<()> {
-        if sort {
-            data.sort_by_key(HasTsInit::ts_init);
-        }
-
+        // No sort here: the replay iterator stable-sorts every batch by a key led by `ts_init`.
         let stream_name =
             self.register_added_data(data.iter().map(DataRef::from), client_id, validate)?;
         self.data_iterator.add_data(&stream_name, data, true);
