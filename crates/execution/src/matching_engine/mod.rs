@@ -2260,12 +2260,17 @@ impl OrderMatchingEngine {
             }
         }
 
+        let idle = self.collapse_bar_trades && self.last_trade_size.is_none();
         self.collapse_bar_trades = false;
 
         if let Some((price, size, aggressor_side)) = self.last_bar_trade.take() {
             // A zero size close sets `core.last` without a trade tick, so keep it
             let last = self.core.last;
-            self.process_bar_trade_tick(bar, price, size, aggressor_side, "bar trade tick");
+            if idle {
+                self.apply_idle_bar_trade(bar, price, size);
+            } else {
+                self.process_bar_trade_tick(bar, price, size, aggressor_side, "bar trade tick");
+            }
             self.core.last = last;
         }
 
@@ -2345,6 +2350,26 @@ impl OrderMatchingEngine {
         self.trailing_reopen_prices.last_stale = false;
         self.iterate(trade_tick.ts_init, AggressorSide::NoAggressor);
         true
+    }
+
+    // Nothing could match for the whole bar, so `iterate` would only reset bid and ask from
+    // the book, and the trade tick would only be read for its price, size and timestamp
+    fn apply_idle_bar_trade(&mut self, bar: &Bar, price: Price, size: Quantity) {
+        self.ids_generator.skip_trade_id();
+        let update_count = self.book.update_count;
+
+        if let Err(e) = self.book.update_trade(price, size, bar.ts_init) {
+            log::warn!(
+                "Skipping bar trade tick for {}: update_trade failed: {e}",
+                bar.instrument_id(),
+            );
+            return;
+        }
+
+        self.confirm_trailing_book_prices(update_count);
+        self.reset_trade_liquidity(bar.ts_init);
+        self.core.bid = self.book.best_bid_price();
+        self.core.ask = self.book.best_ask_price();
     }
 
     fn process_quotes_from_bar(&mut self) {

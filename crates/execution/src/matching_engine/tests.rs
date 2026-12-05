@@ -6402,7 +6402,23 @@ fn test_bar_trades_without_orders_match_per_tick_processing(
         (4, ["99.50", "100.50", "98.50", "100.00"]),
     ];
 
-    for (ts, [open, high, low, close]) in bars {
+    for (index, (ts, [open, high, low, close])) in bars.into_iter().enumerate() {
+        for (engine, _) in &mut engines {
+            match index {
+                // Liquidity left over from an earlier trade, which the next accepted trade releases
+                1 => {
+                    engine.l1_trade_size = Some(Quantity::from("0.003").raw());
+                    engine.trade_consumption = Quantity::from("0.001").raw();
+                }
+                // A reopen records the closure prices, which the next accepted trade clears
+                2 => {
+                    engine.process_status(MarketStatusAction::Close);
+                    engine.process_status(MarketStatusAction::Trading);
+                }
+                _ => {}
+            }
+        }
+
         let ts = UnixNanos::from(ts);
         let bar = Bar::new(
             bar_type,
@@ -6429,6 +6445,11 @@ fn test_bar_trades_without_orders_match_per_tick_processing(
                 engine.fill_at_market,
                 engine.l1_trade_size,
                 engine.trade_consumption,
+                (
+                    engine.trailing_reopen_prices.bids.clone(),
+                    engine.trailing_reopen_prices.asks.clone(),
+                    engine.trailing_reopen_prices.last_stale,
+                ),
             );
             (engine.book.sequence - sequence, state)
         });
