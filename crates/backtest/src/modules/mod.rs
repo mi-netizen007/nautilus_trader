@@ -47,7 +47,7 @@ pub struct ExchangeContext<'a> {
     /// All instruments registered on the exchange.
     pub instruments: &'a AHashMap<InstrumentId, InstrumentAny>,
     /// All matching engines, providing order book access.
-    pub matching_engines: &'a IndexMap<InstrumentId, OrderMatchingEngine>,
+    pub matching_engines: &'a IndexMap<InstrumentId, OrderMatchingEngine, ahash::RandomState>,
     /// Read-only cache access for querying positions and other state.
     pub cache: &'a Cache,
 }

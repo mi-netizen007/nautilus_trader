@@ -179,7 +179,7 @@ pub struct SimulatedExchange {
     latency_model: Option<LatencyModelHandle>,
     instruments: AHashMap<InstrumentId, InstrumentAny>,
     initial_instruments: AHashMap<InstrumentId, InstrumentAny>,
-    matching_engines: IndexMap<InstrumentId, OrderMatchingEngine>,
+    matching_engines: IndexMap<InstrumentId, OrderMatchingEngine, ahash::RandomState>,
     last_raw_id: u32,
     pending_funding_rates: BTreeMap<(UnixNanos, InstrumentId), FundingRateUpdate>,
     funding_settlements: AHashSet<(UnixNanos, InstrumentId)>,
@@ -273,7 +273,7 @@ impl SimulatedExchange {
             latency_model: config.latency_model,
             instruments: AHashMap::new(),
             initial_instruments: AHashMap::new(),
-            matching_engines: IndexMap::new(),
+            matching_engines: IndexMap::default(),
             last_raw_id: 0,
             pending_funding_rates: BTreeMap::new(),
             funding_settlements: AHashSet::new(),
@@ -697,7 +697,9 @@ impl SimulatedExchange {
 
     /// Returns a reference to all matching engines keyed by instrument ID.
     #[must_use]
-    pub const fn get_matching_engines(&self) -> &IndexMap<InstrumentId, OrderMatchingEngine> {
+    pub const fn get_matching_engines(
+        &self,
+    ) -> &IndexMap<InstrumentId, OrderMatchingEngine, ahash::RandomState> {
         &self.matching_engines
     }
 

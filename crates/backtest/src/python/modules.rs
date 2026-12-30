@@ -550,7 +550,7 @@ mod tests {
 
     fn with_empty_context<T>(f: impl FnOnce(&ExchangeContext<'_>) -> T) -> T {
         let instruments = AHashMap::new();
-        let matching_engines = IndexMap::new();
+        let matching_engines = IndexMap::default();
         let cache = Cache::default();
         f(&ExchangeContext {
             venue: Venue::new("SIM"),

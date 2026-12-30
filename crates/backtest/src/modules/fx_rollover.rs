@@ -1170,7 +1170,7 @@ mod tests {
         );
 
         let instruments = AHashMap::new();
-        let matching_engines = IndexMap::new();
+        let matching_engines = IndexMap::default();
         let cache = Cache::default();
         let ctx = ExchangeContext {
             venue: Venue::new("SIM"),
@@ -1300,7 +1300,7 @@ mod tests {
             ])
         );
         let instruments = AHashMap::new();
-        let matching_engines = IndexMap::new();
+        let matching_engines = IndexMap::default();
         let cache = Cache::default();
         let ctx = ExchangeContext {
             venue: Venue::new("SIM"),
