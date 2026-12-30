@@ -88,7 +88,9 @@ use crate::{
     python::{
         cache::PyCache,
         clock::PyClock,
-        delivery::{DataDelivery, DataInvocation, HookCall, HookOwner, call_data_hook, queue},
+        delivery::{
+            DataDelivery, DataEvent, DataInvocation, HookCall, HookOwner, call_data_hook, queue,
+        },
         entry::{
             call_on_order, call_order_list_hooks, direct_call_error, lifecycle_hook,
             lifecycle_hook_name, load_state, load_state_pydict, save_state, save_state_pydict,
@@ -3244,10 +3246,6 @@ fn call_on_time_event(actor: &mut PyDataActorInner, event: &TimeEvent) {
 }
 
 // Queued delivery to a Python actor: every step that runs Python holds no actor access
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the queue slot holds the copy inline, where its storage charge counts it"
-)]
 enum ActorCallback {
     Data(DataDelivery),
     Time { event: TimeEvent, complete: bool },
@@ -3274,6 +3272,10 @@ impl ActorCallback {
 
 impl DetachedCallback<PyDataActorInner> for ActorCallback {
     type Invocation = ActorInvocation;
+
+    fn boxed_bytes(payload: &dyn Any) -> usize {
+        DataEvent::boxed_bytes(payload)
+    }
 
     fn prepare(&mut self, actor: &mut PyDataActorInner, current: bool) -> Option<ActorInvocation> {
         match self {

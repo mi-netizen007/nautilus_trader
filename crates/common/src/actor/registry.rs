@@ -517,6 +517,15 @@ pub trait DetachedCallback<T: Actor>: 'static {
     /// Whether an author hook follows the lifecycle generation bound at admission.
     const LIFECYCLE_BOUND: bool = true;
 
+    /// Returns the heap bytes the callback built for `payload` holds outside its queue slot.
+    ///
+    /// Admission charges the slot inline, so a callback that boxes part of its copy adds the boxed
+    /// bytes here.
+    fn boxed_bytes(payload: &dyn std::any::Any) -> usize {
+        let _ = payload;
+        0
+    }
+
     /// Prepares the next invocation, or returns `None` when delivery is complete.
     ///
     /// `current` is `false` when the actor has changed lifecycle state since admission. Then

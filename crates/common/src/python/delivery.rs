@@ -22,7 +22,7 @@
 //! [`call_data_hook`] serves synchronous delivery from the same table of data route hooks. It
 //! converts the borrowed payload and calls the hook while its caller holds access to the component.
 
-use std::{any::Any, fmt::Debug, rc::Rc};
+use std::{any::Any, cell::RefCell, fmt::Debug, rc::Rc};
 
 use nautilus_core::python::{to_pyruntime_err, upgrade_py_weakref};
 #[cfg(feature = "defi")]
@@ -38,7 +38,11 @@ use nautilus_model::{
     orderbook::OrderBook,
     python::instruments::instrument_any_to_pyobject,
 };
-use pyo3::{IntoPyObjectExt, prelude::*, types::PyWeakrefReference};
+use pyo3::{
+    IntoPyObjectExt,
+    prelude::*,
+    types::{PyString, PyWeakrefReference},
+};
 use ustr::Ustr;
 
 use crate::{
@@ -68,7 +72,7 @@ where
     C: DetachedCallback<T>,
     E: CallbackPayload,
 {
-    let heap_bytes = event.heap_bytes();
+    let heap_bytes = event.heap_bytes() + C::boxed_bytes(event);
 
     // A rejected admission is not a missing destination
     let Some(admission) = reserve_actor_detached::<T, C>(actor_id, heap_bytes) else {
@@ -378,6 +382,23 @@ impl HookCall {
     }
 }
 
+// Hook names are a small fixed set of literals, so each becomes a Python string once per thread
+fn hook_name<'py>(py: Python<'py>, name: &'static str) -> Bound<'py, PyString> {
+    thread_local! {
+        static NAMES: RefCell<Vec<(&'static str, Py<PyString>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    NAMES.with_borrow_mut(|names| {
+        if let Some((_, interned)) = names.iter().find(|(known, _)| std::ptr::eq(*known, name)) {
+            return interned.bind(py).clone();
+        }
+        let interned = PyString::intern(py, name);
+        names.push((name, interned.clone().unbind()));
+        interned
+    })
+}
+
 // Returns false if conversion or method lookup invalidated a queued hook
 pub(super) fn call_current_hook(
     py: Python<'_>,
@@ -391,7 +412,7 @@ pub(super) fn call_current_hook(
             return Ok(false);
         }
 
-        let hook = instance.bind(py).getattr(name)?;
+        let hook = instance.bind(py).getattr(hook_name(py, name))?;
 
         if !is_current() {
             return Ok(false);
@@ -442,19 +463,26 @@ pub trait HookPayload {
     fn to_pyobject(&self, py: Python<'_>) -> PyResult<Py<PyAny>>;
 }
 
+macro_rules! data_event_slot {
+    ($payload:ty) => { $payload };
+    ($payload:ty, boxed) => { Box<$payload> };
+    (@new $value:expr) => { $value };
+    (@new $value:expr, boxed) => { Box::new($value) };
+}
+
 macro_rules! data_events {
     ($(
         $(#[$cfg:meta])?
-        $variant:ident($payload:ty) => $hook:literal, |$py:ident, $event:ident| $convert:expr;
+        $variant:ident($payload:ty) $(as $boxed:ident)? => $hook:literal,
+            |$py:ident, $event:ident| $convert:expr;
     )*) => {
         /// A data route payload copied for delivery to its Python hook.
+        ///
+        /// Payloads larger than a bar are boxed, so a queued bar, quote, or trade is not copied
+        /// at the size of an order book depth snapshot.
         #[derive(Debug)]
-        #[expect(
-            clippy::large_enum_variant,
-            reason = "the queue slot holds the copy inline, where its storage charge counts it"
-        )]
         pub enum DataEvent {
-            $($(#[$cfg])? $variant($payload),)*
+            $($(#[$cfg])? $variant(data_event_slot!($payload $(, $boxed)?)),)*
         }
 
         impl DataEvent {
@@ -464,11 +492,28 @@ macro_rules! data_events {
                 $(
                     $(#[$cfg])?
                     if let Some(payload) = payload.downcast_ref::<$payload>() {
-                        return Some(Self::$variant(Clone::clone(payload)));
+                        let payload = Clone::clone(payload);
+                        return Some(Self::$variant(data_event_slot!(@new payload $(, $boxed)?)));
                     }
                 )*
 
                 None
+            }
+
+            /// Returns the size of the boxed copy that delivering `payload` allocates, if any.
+            #[must_use]
+            pub fn boxed_bytes(payload: &dyn Any) -> usize {
+                $(
+                    $(#[$cfg])?
+                    $(
+                        if payload.is::<$payload>() {
+                            let _ = stringify!($boxed);
+                            return size_of::<$payload>();
+                        };
+                    )?
+                )*
+
+                0
             }
 
             fn hook(&self) -> &'static str {
@@ -479,7 +524,10 @@ macro_rules! data_events {
 
             fn to_pyobject(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
                 match self {
-                    $($(#[$cfg])? Self::$variant(event) => HookPayload::to_pyobject(event, py),)*
+                    $(
+                        $(#[$cfg])?
+                        Self::$variant(event) => <$payload as HookPayload>::to_pyobject(event, py),
+                    )*
                 }
             }
 
@@ -510,10 +558,11 @@ data_events! {
     Signal(Signal) => "on_signal", |py, signal| signal.clone().into_py_any(py);
     QueueState(QueueStateChanged) => "on_queue_state", |py, event| event.clone().into_py_any(py);
     SocketState(SocketStateChanged) => "on_socket_state", |py, event| event.clone().into_py_any(py);
-    Instrument(InstrumentAny) => "on_instrument",
+    Instrument(InstrumentAny) as boxed => "on_instrument",
         |py, instrument| instrument_any_to_pyobject(py, instrument.clone());
     BookDeltas(OrderBookDeltas) => "on_book_deltas", |py, deltas| deltas.clone().into_py_any(py);
-    BookDepth(OrderBookDepth) => "on_book_depth", |py, depth| depth.clone().into_py_any(py);
+    BookDepth(OrderBookDepth) as boxed => "on_book_depth",
+        |py, depth| depth.clone().into_py_any(py);
     Book(OrderBook) => "on_book", |py, book| book.clone().into_py_any(py);
     Quote(QuoteTick) => "on_quote", |py, quote| quote.into_py_any(py);
     Trade(TradeTick) => "on_trade", |py, trade| trade.into_py_any(py);
@@ -529,19 +578,19 @@ data_events! {
         |py, status| status.into_py_any(py);
     InstrumentClose(InstrumentClose) => "on_instrument_close", |py, close| close.into_py_any(py);
     #[cfg(feature = "defi")]
-    Block(Block) => "on_block", |py, block| block.clone().into_py_any(py);
+    Block(Block) as boxed => "on_block", |py, block| block.clone().into_py_any(py);
     #[cfg(feature = "defi")]
-    Pool(Pool) => "on_pool", |py, pool| pool.clone().into_py_any(py);
+    Pool(Pool) as boxed => "on_pool", |py, pool| pool.clone().into_py_any(py);
     #[cfg(feature = "defi")]
-    PoolSwap(PoolSwap) => "on_pool_swap", |py, swap| swap.clone().into_py_any(py);
+    PoolSwap(PoolSwap) as boxed => "on_pool_swap", |py, swap| swap.clone().into_py_any(py);
     #[cfg(feature = "defi")]
-    PoolLiquidityUpdate(PoolLiquidityUpdate) => "on_pool_liquidity_update",
+    PoolLiquidityUpdate(PoolLiquidityUpdate) as boxed => "on_pool_liquidity_update",
         |py, update| update.clone().into_py_any(py);
     #[cfg(feature = "defi")]
     PoolFeeCollect(PoolFeeCollect) => "on_pool_fee_collect",
         |py, collect| collect.clone().into_py_any(py);
     #[cfg(feature = "defi")]
-    PoolFlash(PoolFlash) => "on_pool_flash", |py, flash| flash.clone().into_py_any(py);
+    PoolFlash(PoolFlash) as boxed => "on_pool_flash", |py, flash| flash.clone().into_py_any(py);
 }
 
 impl DataEvent {
@@ -566,10 +615,27 @@ impl DataEvent {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::data::stubs::{stub_bar, stub_depth10};
     use pyo3::ffi::c_str;
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_data_event_is_not_sized_by_its_rare_large_payloads() {
+        // Every queued bar, quote, and trade is copied at the size of the event
+        assert!(size_of::<DataEvent>() < size_of::<InstrumentAny>());
+        assert!(size_of::<DataEvent>() < size_of::<OrderBookDepth>());
+    }
+
+    #[rstest]
+    fn test_boxed_bytes_counts_only_boxed_payloads() {
+        assert_eq!(DataEvent::boxed_bytes(&stub_bar()), 0);
+        assert_eq!(
+            DataEvent::boxed_bytes(&stub_depth10()),
+            size_of::<OrderBookDepth>()
+        );
+    }
 
     #[rstest]
     #[case::current("never", &["convert", "lookup", "hook:payload"], None)]

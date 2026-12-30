@@ -69,15 +69,16 @@ pub(super) trait Backend: DataActor + HookOwner + Debug + 'static {
 // Every step that runs Python holds no access to the component
 #[expect(
     clippy::large_enum_variant,
-    reason = "the queue slot holds the copy inline, where its storage charge counts it"
+    reason = "a data delivery holds a bar-sized copy inline, where its storage charge counts it"
 )]
 pub(super) enum Callback {
     Data {
         delivery: DataDelivery,
         exit: MarketExit,
     },
+    // Boxed: an order event is several times a bar, and a queued bar is copied at the larger size
     Event {
-        event: Event,
+        event: Box<Event>,
         stage: Stage,
     },
 }
@@ -112,7 +113,7 @@ impl Callback {
         };
 
         Some(Self::Event {
-            event,
+            event: Box::new(event),
             stage: Stage::Specific,
         })
     }
@@ -120,6 +121,14 @@ impl Callback {
 
 impl<B: Backend> DetachedCallback<B> for Callback {
     type Invocation = Invocation;
+
+    fn boxed_bytes(payload: &dyn Any) -> usize {
+        if payload.is::<OrderEventAny>() || payload.is::<PositionEvent>() {
+            size_of::<Event>()
+        } else {
+            DataEvent::boxed_bytes(payload)
+        }
+    }
 
     fn prepare(&mut self, component: &mut B, current: bool) -> Option<Invocation> {
         let (event, stage) = match self {
@@ -183,7 +192,7 @@ impl<B: Backend> DetachedCallback<B> for Callback {
                 let name = call.name();
                 call.call(
                     is_current,
-                    |py| event_to_pyobject(py, event.clone()),
+                    |py| event_to_pyobject(py, (**event).clone()),
                     |e| logger.log_callback_error(name, Err(e)),
                 );
             }
