@@ -106,14 +106,8 @@ impl DataIterator {
     /// When `append_data` is true the stream gets lower priority on equal replay keys;
     /// when false (prepend) it wins ties. Named replacements retain their original priority.
     /// Empty input leaves any existing stream unchanged.
-    pub fn add_data(&mut self, name: &str, mut data: Vec<Data>, append_data: bool) {
-        if data.is_empty() {
-            return;
-        }
-
-        data.sort_by_key(|item| replay_key(DataRef::from(item)));
-
-        self.add_stream(name, Some(ReplayBatch::from_data(data)), append_data);
+    pub fn add_data(&mut self, name: &str, data: Vec<Data>, append_data: bool) {
+        self.add_batch(name, ReplayBatch::from_data(data), append_data);
     }
 
     /// Adds (or replaces) a named typed data stream.
@@ -805,27 +799,19 @@ fn sort_by_replay_key(batch: &mut DataBatch) {
             sort_view_by_replay_key(data, |item| DataRef::Instrument(item));
         }
         DataBatch::Custom(data) => sort_view_by_replay_key(data, |item| DataRef::Custom(item)),
-        DataBatch::BookDelta(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::BookDelta(item));
-        }
+        DataBatch::BookDelta(data) => sort_view_by_ts_init(data),
         DataBatch::BookDeltas(data) => {
             sort_view_by_replay_key(data, |item| DataRef::BookDeltas(item));
         }
         DataBatch::BookDepth(data) => {
             sort_view_by_replay_key(data, |item| DataRef::BookDepth(item));
         }
-        DataBatch::Quote(data) => sort_view_by_replay_key(data, |item| DataRef::Quote(item)),
-        DataBatch::Trade(data) => sort_view_by_replay_key(data, |item| DataRef::Trade(item)),
-        DataBatch::Bar(data) => sort_view_by_replay_key(data, |item| DataRef::Bar(item)),
-        DataBatch::MarkPrice(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::MarkPrice(item));
-        }
-        DataBatch::IndexPrice(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::IndexPrice(item));
-        }
-        DataBatch::FundingRate(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::FundingRate(item));
-        }
+        DataBatch::Quote(data) => sort_view_by_ts_init(data),
+        DataBatch::Trade(data) => sort_view_by_ts_init(data),
+        DataBatch::Bar(data) => sort_view_by_ts_init(data),
+        DataBatch::MarkPrice(data) => sort_view_by_ts_init(data),
+        DataBatch::IndexPrice(data) => sort_view_by_ts_init(data),
+        DataBatch::FundingRate(data) => sort_view_by_ts_init(data),
         DataBatch::OptionGreeks(data) => {
             sort_view_by_replay_key(data, |item| DataRef::OptionGreeks(item));
         }
@@ -852,6 +838,24 @@ fn sort_view_by_replay_key<T: Clone>(view: &mut BatchView<T>, as_ref: fn(&T) -> 
     if !view.is_sorted_by_key(|item| replay_key(as_ref(item))) {
         view.make_mut().sort_by_key(|item| replay_key(as_ref(item)));
     }
+}
+
+// For rows whose replay key is `ts_init` alone. Orders compact positions, so each row is copied
+// once rather than once per merge pass.
+fn sort_view_by_ts_init<T: Copy + HasTsInit>(view: &mut BatchView<T>) {
+    if view.is_sorted_by_key(HasTsInit::ts_init) {
+        return;
+    }
+
+    let mut order: Vec<(UnixNanos, usize)> = view
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.ts_init(), index))
+        .collect();
+    order.sort_by_key(|(ts_init, _)| *ts_init);
+
+    let sorted: Vec<T> = order.into_iter().map(|(_, index)| view[index]).collect();
+    *view = BatchView::from(sorted);
 }
 
 /// Internal convenience struct to keep heap entries ordered by replay key and priority.
@@ -2398,6 +2402,40 @@ mod tests {
 
         assert_eq!(Arc::strong_count(&data), 2);
         assert_eq!(collect_ts(&mut it), vec![100, 200]);
+    }
+
+    #[rstest]
+    fn test_add_data_keeps_insertion_order_at_equal_timestamps() {
+        let mut it = DataIterator::new();
+        let rows = [
+            ("A.X", 100),
+            ("A.X", 200),
+            ("B.X", 100),
+            ("B.X", 200),
+            ("C.X", 100),
+        ];
+
+        it.add_data(
+            "typed",
+            rows.iter().map(|(id, ts)| quote(id, *ts)).collect(),
+            true,
+        );
+
+        let mut order = Vec::new();
+
+        while let ReplayPoll::Ready(row) = it.next().unwrap() {
+            order.push((row.instrument_id().to_string(), row.ts_init().as_u64()));
+        }
+        assert_eq!(
+            order,
+            [
+                ("A.X".to_string(), 100),
+                ("B.X".to_string(), 100),
+                ("C.X".to_string(), 100),
+                ("A.X".to_string(), 200),
+                ("B.X".to_string(), 200),
+            ]
+        );
     }
 
     #[rstest]
