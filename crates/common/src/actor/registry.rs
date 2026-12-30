@@ -106,6 +106,8 @@ thread_local! {
 /// Registry for storing actors.
 pub struct ActorRegistry {
     actors: RefCell<AHashMap<Ustr, Registration>>,
+    // Advances on every change to `actors`, so an unchanged epoch means every entry is unchanged
+    epoch: Cell<u64>,
 }
 
 impl Debug for ActorRegistry {
@@ -128,6 +130,7 @@ impl ActorRegistry {
     pub fn new() -> Self {
         Self {
             actors: RefCell::new(AHashMap::new()),
+            epoch: Cell::new(0),
         }
     }
 
@@ -147,7 +150,12 @@ impl ActorRegistry {
         );
 
         drop(actors);
+        self.advance_epoch();
         drop(previous);
+    }
+
+    fn advance_epoch(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
     }
 
     pub fn get(&self, id: &Ustr) -> Option<Rc<UnsafeCell<dyn Actor>>> {
@@ -169,7 +177,9 @@ impl ActorRegistry {
 
     /// Removes an actor from the registry.
     pub fn remove(&self, id: &Ustr) -> Option<Rc<UnsafeCell<dyn Actor>>> {
-        self.actors.borrow_mut().remove(id).map(|entry| entry.actor)
+        let removed = self.actors.borrow_mut().remove(id);
+        self.advance_epoch();
+        removed.map(|entry| entry.actor)
     }
 
     /// Checks if an actor with the `id` exists.
@@ -395,22 +405,27 @@ struct Registration {
 }
 
 impl Registration {
-    fn find(id: &Ustr) -> Option<Self> {
+    fn find_at_epoch(id: &Ustr) -> Option<(Self, u64)> {
         ACTOR_REGISTRY
-            .try_with(|registry| registry.actors.borrow().get(id).cloned())
+            .try_with(|registry| {
+                let registration = registry.actors.borrow().get(id).cloned()?;
+                Some((registration, registry.epoch.get()))
+            })
             .ok()
             .flatten()
     }
 
-    // Compares identities only, because the actor can be in use
-    fn is_current(&self, id: &Ustr) -> bool {
+    // Compares identities only, because the actor can be in use. An unchanged epoch means the
+    // entry found at `epoch` is still the one registered.
+    fn is_current_since(&self, id: &Ustr, epoch: u64) -> bool {
         ACTOR_REGISTRY
             .try_with(|registry| {
-                registry
-                    .actors
-                    .borrow()
-                    .get(id)
-                    .is_some_and(|entry| Rc::ptr_eq(&entry.identity, &self.identity))
+                registry.epoch.get() == epoch
+                    || registry
+                        .actors
+                        .borrow()
+                        .get(id)
+                        .is_some_and(|entry| Rc::ptr_eq(&entry.identity, &self.identity))
             })
             .unwrap_or(false)
     }
@@ -419,7 +434,7 @@ impl Registration {
 // Each registration has its own identity, including when the same allocation registers again
 #[cfg(feature = "python")]
 pub(super) fn registration_identity(id: &Ustr) -> Option<Rc<()>> {
-    Registration::find(id).map(|registration| registration.identity)
+    Registration::find_at_epoch(id).map(|(registration, _)| registration.identity)
 }
 
 // Matches by address because an actor's ID can change after registration
@@ -438,12 +453,13 @@ pub(super) fn reserve_actor<T: Actor, E: 'static>(
     id: Ustr,
     heap_bytes: usize,
 ) -> Option<ActorAdmission<T, E>> {
-    let registration = Registration::find(&id)?;
+    let (registration, epoch) = Registration::find_at_epoch(&id)?;
     let generation = registration.lifecycle.get();
     let admission = super::dispatch::reserve(heap_bytes)?;
     Some(ActorAdmission {
         id,
         registration,
+        epoch,
         generation,
         admission,
     })
@@ -452,6 +468,7 @@ pub(super) fn reserve_actor<T: Actor, E: 'static>(
 pub(super) struct ActorAdmission<T: Actor, E> {
     id: Ustr,
     registration: Registration,
+    epoch: u64,
     generation: u64,
     admission: super::dispatch::Admission<ActorDelivery<T, E>>,
 }
@@ -463,6 +480,7 @@ impl<T: Actor, E: 'static> ActorAdmission<T, E> {
             ActorDelivery {
                 id: self.id,
                 registration: self.registration,
+                epoch: self.epoch,
                 generation: self.generation,
                 event,
                 handler,
@@ -475,6 +493,7 @@ impl<T: Actor, E: 'static> ActorAdmission<T, E> {
 struct ActorDelivery<T: Actor, E> {
     id: Ustr,
     registration: Registration,
+    epoch: u64,
     generation: u64,
     event: E,
     handler: fn(&mut T, &E, bool),
@@ -482,7 +501,7 @@ struct ActorDelivery<T: Actor, E> {
 
 impl<T: Actor, E> ActorDelivery<T, E> {
     fn run(&mut self) -> bool {
-        if !self.registration.is_current(&self.id) {
+        if !self.registration.is_current_since(&self.id, self.epoch) {
             return true;
         }
 
@@ -554,12 +573,13 @@ pub fn reserve_actor_detached<T: Actor, C: DetachedCallback<T>>(
     id: Ustr,
     heap_bytes: usize,
 ) -> Option<ActorDetachedAdmission<T, C>> {
-    let registration = Registration::find(&id)?;
+    let (registration, epoch) = Registration::find_at_epoch(&id)?;
     let generation = registration.lifecycle.get();
     let admission = super::dispatch::reserve(heap_bytes)?;
     Some(ActorDetachedAdmission {
         id,
         registration,
+        epoch,
         generation,
         admission,
     })
@@ -570,6 +590,7 @@ pub fn reserve_actor_detached<T: Actor, C: DetachedCallback<T>>(
 pub struct ActorDetachedAdmission<T: Actor, C> {
     id: Ustr,
     registration: Registration,
+    epoch: u64,
     generation: u64,
     admission: super::dispatch::Admission<ActorDetachedDelivery<T, C>>,
 }
@@ -590,6 +611,7 @@ impl<T: Actor, C: DetachedCallback<T>> ActorDetachedAdmission<T, C> {
             ActorDetachedDelivery {
                 id: self.id,
                 registration: self.registration,
+                epoch: self.epoch,
                 generation: self.generation,
                 callback,
                 marker: PhantomData,
@@ -602,6 +624,7 @@ impl<T: Actor, C: DetachedCallback<T>> ActorDetachedAdmission<T, C> {
 struct ActorDetachedDelivery<T: Actor, C> {
     id: Ustr,
     registration: Registration,
+    epoch: u64,
     generation: u64,
     callback: C,
     marker: PhantomData<fn(&mut T)>,
@@ -611,7 +634,9 @@ impl<T: Actor, C: DetachedCallback<T>> ActorDetachedDelivery<T, C> {
     // Returns false while the actor is busy; the next attempt resumes at the pending step
     fn run(&mut self) -> bool {
         loop {
-            if super::dispatch::failure().is_some() || !self.registration.is_current(&self.id) {
+            if super::dispatch::failure().is_some()
+                || !self.registration.is_current_since(&self.id, self.epoch)
+            {
                 return true;
             }
 
@@ -639,7 +664,7 @@ impl<T: Actor, C: DetachedCallback<T>> ActorDetachedDelivery<T, C> {
 
             self.callback.invoke(invocation, || {
                 super::dispatch::failure().is_none()
-                    && self.registration.is_current(&self.id)
+                    && self.registration.is_current_since(&self.id, self.epoch)
                     && (!C::LIFECYCLE_BOUND || self.registration.lifecycle.get() == self.generation)
             });
         }
@@ -649,7 +674,11 @@ impl<T: Actor, C: DetachedCallback<T>> ActorDetachedDelivery<T, C> {
 #[cfg(test)]
 /// Clears the actor registry (for test isolation).
 pub fn clear_actor_registry() {
-    let actors = with_actor_registry(|registry| std::mem::take(&mut *registry.actors.borrow_mut()));
+    let actors = with_actor_registry(|registry| {
+        let actors = std::mem::take(&mut *registry.actors.borrow_mut());
+        registry.advance_epoch();
+        actors
+    });
     drop(actors);
 }
 
@@ -867,6 +896,29 @@ mod tests {
 
         assert_eq!(result.unwrap().delivered, 1);
         assert_eq!(*trace.borrow(), ["drop:callback free=true"]);
+        dispatch::clear().unwrap();
+    }
+
+    #[rstest]
+    fn detached_delivery_reaches_its_registration_after_another_actor_registers() {
+        let (id, allocation, trace) = detached_fixture("detached-epoch");
+        commit_detached(id, TracedCallback::new(1, &allocation, &trace));
+        let other = Ustr::from("detached-epoch-other");
+        register_actor(TestActor {
+            id: other,
+            value: 0,
+        });
+
+        let result = dispatch::drain(8);
+
+        assert_eq!(result.unwrap().delivered, 1);
+        assert!(
+            trace
+                .borrow()
+                .iter()
+                .any(|line| line.starts_with("invoke:1"))
+        );
+        deregister_actor(&other);
         dispatch::clear().unwrap();
     }
 
@@ -1226,11 +1278,12 @@ mod tests {
         clear_actor_registry();
         let id = Ustr::from("busy-delivery");
         let allocation = register_actor(TestActor { id, value: 11 });
-        let registration = with_actor_registry(|registry| registry.actors.borrow()[&id].clone());
+        let (registration, epoch) = Registration::find_at_epoch(&id).unwrap();
 
         let mut delivery = ActorDelivery {
             id,
             registration,
+            epoch,
             generation: 0,
             event: 23,
             handler: |actor: &mut TestActor, value: &i32, _| actor.value = *value,
