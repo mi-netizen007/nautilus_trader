@@ -151,6 +151,49 @@ pub(crate) const POWERS_OF_10: [u64; 17] = [
     10_000_000_000_000_000, // 10^16
 ];
 
+/// Precomputed powers of 5, the odd factor of each entry in [`POWERS_OF_10`].
+#[cfg(feature = "high-precision")]
+const POWERS_OF_5: [u64; 17] = {
+    let mut powers = [1; 17];
+    let mut exp = 1;
+
+    while exp < powers.len() {
+        powers[exp] = powers[exp - 1] * 5;
+        exp += 1;
+    }
+
+    powers
+};
+
+/// Divides `raw` by `10^exp`, returning the quotient and whether the division is exact.
+///
+/// Dividing by `2^exp` first leaves most values in 64 bits, where the division by `5^exp` is one
+/// instruction rather than a call.
+#[cfg(feature = "high-precision")]
+#[inline(always)]
+pub(crate) fn div_power_of_10(raw: u128, exp: usize) -> (u128, bool) {
+    let shifted = raw >> exp;
+
+    if let Ok(shifted) = u64::try_from(shifted) {
+        let divisor = POWERS_OF_5[exp];
+        let quotient = shifted / divisor;
+        let exact = quotient * divisor == shifted && raw.trailing_zeros() as usize >= exp;
+        return (u128::from(quotient), exact);
+    }
+
+    let scale = u128::from(POWERS_OF_10[exp]);
+    let quotient = raw / scale;
+    (quotient, quotient * scale == raw)
+}
+
+/// Divides `raw` by `10^exp`, returning the quotient and whether the division is exact.
+#[cfg(not(feature = "high-precision"))]
+#[inline(always)]
+pub(crate) const fn div_power_of_10(raw: u64, exp: usize) -> (u64, bool) {
+    let scale = POWERS_OF_10[exp];
+    (raw / scale, raw.is_multiple_of(scale))
+}
+
 // Compile-time verification that FIXED_PRECISION is within table bounds.
 // We index POWERS_OF_10[FIXED_PRECISION] when precision=0, so need strict `<`.
 const _: () = assert!(
@@ -538,6 +581,12 @@ pub fn check_fixed_raw_u128(raw: u128, precision: u8) -> anyhow::Result<()> {
     }
 
     let exp = usize::from(FIXED_PRECISION - precision);
+
+    #[cfg(feature = "high-precision")]
+    if div_power_of_10(raw, exp).1 {
+        return Ok(());
+    }
+
     let scale = u128::from(POWERS_OF_10[exp]);
     let remainder = raw % scale;
     if remainder != 0 {
@@ -1086,6 +1135,34 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_div_power_of_10_matches_plain_division() {
+        for (exp, power) in POWERS_OF_10.iter().enumerate() {
+            let scale = u128::from(*power);
+            let edge = u128::from(u64::MAX) << exp;
+            let bases = [
+                0,
+                scale,
+                7 * scale,
+                1_234_567 * scale,
+                edge,
+                edge + (1 << exp),
+                u128::MAX,
+            ];
+
+            for base in bases {
+                for raw in [base.saturating_sub(1), base, base.saturating_add(1)] {
+                    assert_eq!(
+                        div_power_of_10(raw, exp),
+                        (raw / scale, raw % scale == 0),
+                        "raw={raw} exp={exp}"
+                    );
+                }
+            }
+        }
+    }
 
     #[rstest]
     fn test_correct_raw_rounds_half_away_from_zero() {

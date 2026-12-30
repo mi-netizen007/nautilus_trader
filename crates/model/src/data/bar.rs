@@ -44,7 +44,7 @@ use crate::{
     identifiers::{InstrumentId, TradeId},
     types::{
         Price, Quantity,
-        fixed::{FIXED_DECIMAL, FIXED_PRECISION},
+        fixed::{FIXED_DECIMAL, FIXED_PRECISION, div_power_of_10},
         quantity::QuantityRaw,
     },
 };
@@ -1450,9 +1450,14 @@ impl BarTickSizes {
     pub fn from_volume(volume: Quantity, size_increment: Quantity) -> Self {
         let precision_diff = FIXED_PRECISION.saturating_sub(volume.precision);
         let scale = QuantityRaw::pow(10, u32::from(precision_diff));
-        let units = volume.raw() / scale;
-        let increment_units = (size_increment.raw() / scale).max(1);
-        let increments = units / increment_units;
+        let exp = usize::from(precision_diff);
+        let (units, _) = div_power_of_10(volume.raw(), exp);
+        let increment_units = div_power_of_10(size_increment.raw(), exp).0.max(1);
+        let increments = if increment_units == 1 {
+            units
+        } else {
+            units / increment_units
+        };
         let zero = Quantity::zero(volume.precision);
         let size =
             |increments| Quantity::from_raw(increments * increment_units * scale, volume.precision);
